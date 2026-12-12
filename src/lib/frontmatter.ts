@@ -35,6 +35,11 @@ interface Line {
   indent: number;
   text: string;
   number: number;
+  /**
+   * Set on a line inside a `|` or `>` block scalar. `raw` is the line as written: in a
+   * block scalar a blank line, a leading `#` and extra indentation are all content.
+   */
+  raw?: string;
 }
 
 const FRONTMATTER_FENCE = /^---\s*$/;
@@ -100,24 +105,50 @@ export function parseYamlMapping(rawLines: string[]): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** Drop blank and comment-only lines, and reject syntax the parser will not guess at. */
+/**
+ * Drop blank and comment-only lines, and reject syntax the parser will not guess at.
+ * Lines inside a block scalar are kept as written, since they are its content.
+ */
 function toLines(rawLines: string[]): Line[] {
   const lines: Line[] = [];
+  let blockIndent: number | undefined;
   rawLines.forEach((raw, index) => {
     const number = index + 1;
-    if (raw.includes('\t') && raw.trim().length > 0 && /^\s*\t/.test(raw)) {
+    const trimmed = raw.trim();
+    const indent = raw.length - raw.trimStart().length;
+    if (blockIndent !== undefined) {
+      if (trimmed.length === 0 || indent > blockIndent) {
+        // A blank line sorts after every indentation, so it stays inside any block.
+        lines.push({
+          indent: trimmed.length === 0 ? Infinity : indent,
+          text: trimmed,
+          number,
+          raw,
+        });
+        return;
+      }
+      blockIndent = undefined;
+    }
+    if (raw.includes('\t') && trimmed.length > 0 && /^\s*\t/.test(raw)) {
       throw new FrontmatterParseError(`line ${number}: YAML does not allow tabs for indentation`);
     }
-    const trimmed = raw.trim();
     if (trimmed.length === 0 || trimmed.startsWith('#')) return;
     if (FRONTMATTER_FENCE.test(trimmed) || DOCUMENT_END.test(trimmed)) {
       throw new FrontmatterParseError(
         `line ${number}: multiple YAML documents are not supported in frontmatter`
       );
     }
-    lines.push({ indent: raw.length - raw.trimStart().length, text: trimmed, number });
+    lines.push({ indent, text: trimmed, number });
+    if (opensBlockScalar(trimmed)) blockIndent = indent;
   });
   return lines;
+}
+
+/** Whether a `key: |` or `- key: >` line starts a block scalar. */
+function opensBlockScalar(text: string): boolean {
+  const entry = text.startsWith('- ') ? text.slice(2).trim() : text;
+  const split = splitKeyValue(entry);
+  return split !== undefined && matchBlockScalar(stripComment(split.rest).trim()) !== undefined;
 }
 
 /**
@@ -346,15 +377,59 @@ function readBlockScalar(
   indent: number,
   header: { fold: boolean; chomp: string }
 ): { value: string; next: number } {
-  const collected: string[] = [];
+  const raws: string[] = [];
   let index = start;
-  while (index < lines.length && lines[index]!.indent > indent) {
-    collected.push(lines[index]!.text);
+  for (
+    let line = lines[index];
+    line?.raw !== undefined && line.indent > indent;
+    line = lines[index]
+  ) {
+    raws.push(line.raw);
     index += 1;
   }
-  const joined = header.fold ? collected.join(' ') : collected.join('\n');
-  const value = header.chomp === '-' || joined.length === 0 ? joined : `${joined}\n`;
-  return { value, next: index };
+
+  // The first non-blank line sets the block's indentation; deeper lines keep the rest.
+  const contentIndent = Math.min(
+    ...raws.filter((raw) => raw.trim().length > 0).map((raw) => raw.length - raw.trimStart().length)
+  );
+  const body = raws.map((raw) => (raw.trim().length === 0 ? '' : raw.slice(contentIndent)));
+  let trailingBlanks = 0;
+  while (body.length > 0 && body[body.length - 1] === '') {
+    body.pop();
+    trailingBlanks += 1;
+  }
+  if (body.length === 0) return { value: '', next: index };
+
+  const content = header.fold ? foldLines(body) : body.join('\n');
+  const ending =
+    header.chomp === '-' ? '' : header.chomp === '+' ? '\n'.repeat(trailingBlanks + 1) : '\n';
+  return { value: content + ending, next: index };
+}
+
+/**
+ * Fold a `>` block: a line break between two lines becomes a space, a run of blank lines
+ * becomes that many newlines, and breaks next to a more-indented line are kept.
+ */
+function foldLines(body: string[]): string {
+  let out = '';
+  let previous: string | undefined;
+  let blanks = 0;
+  for (const line of body) {
+    if (line === '') {
+      blanks += 1;
+      continue;
+    }
+    if (previous === undefined) {
+      out += '\n'.repeat(blanks);
+    } else {
+      const moreIndented = /^[ \t]/.test(line) || /^[ \t]/.test(previous);
+      out += moreIndented ? '\n'.repeat(blanks + 1) : blanks > 0 ? '\n'.repeat(blanks) : ' ';
+    }
+    out += line;
+    previous = line;
+    blanks = 0;
+  }
+  return out;
 }
 
 /** Strip a trailing `#` comment, which YAML requires to be preceded by whitespace. */

@@ -129,6 +129,44 @@ folded: >-
     ).toEqual({ literal: 'line one\nline two\n', folded: 'wrapped text' });
   });
 
+  it('keeps blank lines, # lines and extra indentation inside a literal block scalar', () => {
+    expect(
+      parse(
+        [
+          'description: |',
+          '  Steps:',
+          '  # Install',
+          '    npm i',
+          '',
+          '  Then run it.',
+          'name: x',
+        ].join('\n')
+      )
+    ).toEqual({ description: 'Steps:\n# Install\n  npm i\n\nThen run it.\n', name: 'x' });
+  });
+
+  it('folds a > block scalar the way YAML does', () => {
+    expect(parse(['a: >', '  one', '  two', '', '  three'].join('\n'))).toEqual({
+      a: 'one two\nthree\n',
+    });
+    expect(parse(['a: >', '  a', '    b', '  c', '', '    e'].join('\n'))).toEqual({
+      a: 'a\n  b\nc\n\n  e\n',
+    });
+  });
+
+  it('applies clip, strip and keep chomping to trailing blank lines', () => {
+    expect(parse(['d: |', '  a', '', '', 'e: 1'].join('\n'))).toEqual({ d: 'a\n', e: 1 });
+    expect(parse(['d: |-', '  a', '', '', 'e: 1'].join('\n'))).toEqual({ d: 'a', e: 1 });
+    expect(parse(['d: |+', '  a', '', '', 'e: 1'].join('\n'))).toEqual({ d: 'a\n\n\n', e: 1 });
+    expect(parse(['d: |', '', '  a'].join('\n'))).toEqual({ d: '\na\n' });
+  });
+
+  it('keeps a # line inside a block scalar of a list item mapping', () => {
+    expect(parse(['s:', '  - n: |', '      # x', '      y'].join('\n'))).toEqual({
+      s: [{ n: '# x\ny\n' }],
+    });
+  });
+
   it('strips comments but keeps # inside values', () => {
     expect(parse('name: a # trailing\nurl: "https://x/y#frag"')).toEqual({
       name: 'a',
